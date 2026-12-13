@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 
@@ -33,7 +34,29 @@ internal static class QrEncoder
             version++;
         }
 
-        byte[] data = new byte[block[0]];
+        // The version table bounds the data and interleaved codewords to 2956 and 3706 bytes.
+        int wordCount = block[0] + (block[2] + block[4]) * block[1];
+        int size = 17 + 4 * version;
+        int cells = size * size;
+        int required = cells + block[0] + wordCount;
+        byte[]? rented = null;
+        Span<byte> scratch = required <= 1024 ? stackalloc byte[required] : (rented = ArrayPool<byte>.Shared.Rent(required));
+        try
+        {
+            Span<byte> data = scratch.Slice(cells, block[0]);
+            Span<byte> codewords = scratch.Slice(cells + block[0], wordCount);
+            WriteData(text, version, byteCount, data);
+            Interleave(data, block, codewords);
+            return new QrMatrix(version, options.ErrorCorrection, codewords, scratch[..cells]).Modules;
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
+
+    private static void WriteData(string text, int version, int byteCount, Span<byte> data)
+    {
         // The ECI mode (0111), UTF-8 assignment (00011010), and byte mode (0100) occupy two bytes.
         data[0] = 0x71;
         data[1] = 0xA4;
@@ -45,44 +68,41 @@ internal static class QrEncoder
         }
         else
         {
-            BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(2), (ushort)byteCount);
+            BinaryPrimitives.WriteUInt16BigEndian(data[2..], (ushort)byteCount);
             payloadStart = 4;
         }
-        Utf8.GetBytes(text, data.AsSpan(payloadStart));
+        Utf8.GetBytes(text, data[payloadStart..]);
         // A zero byte supplies the terminator and alignment bits when space remains.
+        if (payloadStart + byteCount < data.Length) data[payloadStart + byteCount] = 0;
         byte pad = 0xEC;
         for (int i = payloadStart + byteCount + 1; i < data.Length; i++)
         {
             data[i] = pad;
             pad ^= 0xFD;
         }
-
-        return new QrMatrix(version, options.ErrorCorrection, Interleave(data, block)).Modules;
     }
 
-    private static byte[] Interleave(byte[] data, int[] layout)
+    private static void Interleave(ReadOnlySpan<byte> data, int[] layout, Span<byte> result)
     {
         int count = layout[2] + layout[4];
-        var blocks = new ReadOnlyMemory<byte>[count];
-        var corrections = new byte[count][];
-        byte[] polynomial = QrReedSolomon.CreatePolynomial(layout[1]);
+        Span<byte> polynomial = stackalloc byte[layout[1] + 1];
+        Span<byte> correction = stackalloc byte[layout[1]];
+        QrReedSolomon.CreatePolynomial(polynomial);
         int offset = 0;
         for (int i = 0; i < count; i++)
         {
             int length = i < layout[2] ? layout[3] : layout[5];
-            blocks[i] = data.AsMemory(offset, length);
-            corrections[i] = QrReedSolomon.Calculate(blocks[i].Span, polynomial);
+            ReadOnlySpan<byte> block = data.Slice(offset, length);
+            // Every block has the short columns. Only long blocks have one extra byte.
+            for (int column = 0; column < layout[3]; column++)
+                result[column * count + i] = block[column];
+            if (length > layout[3])
+                result[layout[3] * count + i - layout[2]] = block[^1];
+
+            QrReedSolomon.Calculate(block, polynomial, correction);
+            for (int column = 0; column < correction.Length; column++)
+                result[data.Length + column * count + i] = correction[column];
             offset += length;
         }
-        var result = new byte[data.Length + count * layout[1]];
-        int position = 0;
-        for (int column = 0; column < Math.Max(layout[3], layout[5]); column++)
-            foreach (ReadOnlyMemory<byte> bytes in blocks)
-                if (column < bytes.Length)
-                    result[position++] = bytes.Span[column];
-        for (int column = 0; column < layout[1]; column++)
-            foreach (byte[] bytes in corrections)
-                result[position++] = bytes[column];
-        return result;
     }
 }

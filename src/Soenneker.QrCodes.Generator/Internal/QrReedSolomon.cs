@@ -4,50 +4,54 @@ namespace Soenneker.QrCodes.Generator.Internal;
 
 internal static class QrReedSolomon
 {
-    private static byte Multiply(int left, int right)
+    private static readonly byte[] Exp = new byte[512];
+    private static readonly byte[] Log = new byte[256];
+
+    static QrReedSolomon()
     {
-        int result = 0;
-        while (right != 0)
+        int value = 1;
+        for (int i = 0; i < 255; i++)
         {
-            if ((right & 1) != 0)
-                result ^= left;
-            right >>= 1;
-            left <<= 1;
-            if ((left & 256) != 0)
-                left ^= 0x11D; // GF(256) primitive polynomial.
+            Exp[i] = (byte)value;
+            Log[value] = (byte)i;
+            value <<= 1;
+            if (value >= 256) value ^= 0x11D;
         }
-        return (byte)result;
+        for (int i = 255; i < Exp.Length; i++) Exp[i] = Exp[i - 255];
     }
 
-    internal static byte[] CreatePolynomial(int degree)
+    internal static void CreatePolynomial(Span<byte> polynomial)
     {
-        byte[] polynomial = [1];
-        int root = 1;
-        for (int i = 0; i < degree; i++)
+        polynomial.Clear();
+        polynomial[0] = 1;
+        for (int i = 0; i < polynomial.Length - 1; i++)
         {
-            var next = new byte[polynomial.Length + 1];
-            for (int j = 0; j < polynomial.Length; j++)
+            // Walk backwards so the preceding coefficient still belongs to the old polynomial.
+            for (int j = i; j >= 0; j--)
             {
-                next[j] ^= polynomial[j];
-                next[j + 1] ^= Multiply(polynomial[j], root);
+                if (polynomial[j] != 0)
+                    polynomial[j + 1] ^= Exp[Log[polynomial[j]] + i];
             }
-            polynomial = next;
-            root = Multiply(root, 2);
         }
-        return polynomial;
     }
 
-    internal static byte[] Calculate(ReadOnlySpan<byte> data, byte[] polynomial)
+    internal static void Calculate(ReadOnlySpan<byte> data, ReadOnlySpan<byte> polynomial, Span<byte> correction)
     {
-        int degree = polynomial.Length - 1;
-        var dividend = new byte[data.Length + degree];
+        // A QR block contains at most 255 codewords, including its correction bytes.
+        Span<byte> dividend = stackalloc byte[data.Length + correction.Length];
         data.CopyTo(dividend);
+        dividend[data.Length..].Clear();
         for (int i = 0; i < data.Length; i++)
         {
-            byte coefficient = dividend[i];
-            for (int j = 0; j < polynomial.Length; j++)
-                dividend[i + j] ^= Multiply(polynomial[j], coefficient);
+            if (dividend[i] == 0) continue;
+            int factor = Log[dividend[i]];
+            for (int j = 1; j < polynomial.Length; j++)
+            {
+                byte coefficient = polynomial[j];
+                if (coefficient != 0)
+                    dividend[i + j] ^= Exp[Log[coefficient] + factor];
+            }
         }
-        return dividend.AsSpan(data.Length).ToArray();
+        dividend[data.Length..].CopyTo(correction);
     }
 }

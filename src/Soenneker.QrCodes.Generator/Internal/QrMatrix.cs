@@ -2,28 +2,31 @@ using System;
 
 namespace Soenneker.QrCodes.Generator.Internal;
 
-internal sealed class QrMatrix
+internal readonly ref struct QrMatrix
 {
     internal bool[,] Modules { get; }
-    private readonly bool[,] _reserved;
+    private readonly Span<byte> _masks;
+    private static readonly byte[] MaskRows = CreateMaskRows();
     private readonly int _size;
     private readonly int _version;
     private readonly QrCodeErrorCorrection _correction;
 
-    internal QrMatrix(int version, QrCodeErrorCorrection correction, byte[] codewords)
+    internal QrMatrix(int version, QrCodeErrorCorrection correction, ReadOnlySpan<byte> codewords, Span<byte> masks)
     {
         _version = version;
         _correction = correction;
         _size = 17 + 4 * version;
         Modules = new bool[_size, _size];
-        _reserved = new bool[_size, _size];
+        _masks = masks;
+        _masks.Fill(1);
         DrawPatterns();
         PlaceData(codewords);
         int bestMask = 0;
+        int previous = 8; // No mask yet. Shifting a byte by eight yields zero.
         int bestScore = int.MaxValue;
         for (int mask = 0; mask < 8; mask++)
         {
-            ToggleMask(mask);
+            ChangeMask(previous, mask);
             DrawFormat(mask);
             int score = Score();
             if (score < bestScore)
@@ -31,16 +34,16 @@ internal sealed class QrMatrix
                 bestScore = score;
                 bestMask = mask;
             }
-            ToggleMask(mask);
+            previous = mask;
         }
-        ToggleMask(bestMask);
+        if (bestMask != previous) ChangeMask(previous, bestMask);
         DrawFormat(bestMask);
     }
 
     private void Set(int x, int y, bool dark)
     {
         Modules[y, x] = dark;
-        _reserved[y, x] = true;
+        _masks[y * _size + x] = 0;
     }
 
     private void DrawPatterns()
@@ -57,7 +60,7 @@ internal sealed class QrMatrix
         {
             int count = _version / 7 + 2;
             int step = _version == 32 ? 26 : ((_version * 4 + count * 2 + 1) / (count * 2 - 2)) * 2;
-            var centers = new int[count];
+            Span<int> centers = stackalloc int[count];
             centers[0] = 6;
             for (int i = count - 1, coordinate = _size - 7; i > 0; i--, coordinate -= step)
                 centers[i] = coordinate;
@@ -127,7 +130,7 @@ internal sealed class QrMatrix
         Set(8, _size - 8, true);
     }
 
-    private void PlaceData(byte[] codewords)
+    private void PlaceData(ReadOnlySpan<byte> codewords)
     {
         int bit = 0;
         bool upward = true;
@@ -139,7 +142,9 @@ internal sealed class QrMatrix
                 int y = upward ? _size - 1 - row : row;
                 for (int x = right; x >= right - 1; x--)
                 {
-                    if (_reserved[y, x]) continue;
+                    int index = y * _size + x;
+                    if (_masks[index] == 0) continue;
+                    _masks[index] = MaskRows[(y % 12) * 177 + x];
                     if (bit < codewords.Length * 8)
                         Modules[y, x] = ((codewords[bit / 8] >> (7 - bit % 8)) & 1) != 0;
                     bit++;
@@ -151,23 +156,37 @@ internal sealed class QrMatrix
             throw new InvalidOperationException("QR layout does not match codeword capacity.");
     }
 
-    private void ToggleMask(int mask)
+    // All eight mask predicates repeat every twelve rows. Pack their results into
+    // one byte per cell so changing masks takes one traversal without divisions.
+    private static byte[] CreateMaskRows()
     {
+        var rows = new byte[12 * 177];
+        for (int y = 0; y < 12; y++)
+            for (int x = 0; x < 177; x++)
+            {
+                int product = x * y;
+                int sum = x + y;
+                rows[y * 177 + x] = (byte)(
+                    (sum % 2 == 0 ? 1 : 0) |
+                    (y % 2 == 0 ? 2 : 0) |
+                    (x % 3 == 0 ? 4 : 0) |
+                    (sum % 3 == 0 ? 8 : 0) |
+                    ((y / 2 + x / 3) % 2 == 0 ? 16 : 0) |
+                    (product % 2 + product % 3 == 0 ? 32 : 0) |
+                    ((product % 2 + product % 3) % 2 == 0 ? 64 : 0) |
+                    ((sum % 2 + product % 3) % 2 == 0 ? 128 : 0));
+            }
+        return rows;
+    }
+
+    private void ChangeMask(int previous, int next)
+    {
+        int index = 0;
         for (int y = 0; y < _size; y++)
             for (int x = 0; x < _size; x++)
             {
-                bool toggle = mask switch
-                {
-                    0 => (x + y) % 2 == 0,
-                    1 => y % 2 == 0,
-                    2 => x % 3 == 0,
-                    3 => (x + y) % 3 == 0,
-                    4 => (y / 2 + x / 3) % 2 == 0,
-                    5 => x * y % 2 + x * y % 3 == 0,
-                    6 => (x * y % 2 + x * y % 3) % 2 == 0,
-                    _ => ((x + y) % 2 + x * y % 3) % 2 == 0
-                };
-                if (!_reserved[y, x] && toggle) Modules[y, x] = !Modules[y, x];
+                int flags = _masks[index++];
+                Modules[y, x] ^= (((flags >> previous) ^ (flags >> next)) & 1) != 0;
             }
     }
 
@@ -182,38 +201,36 @@ internal sealed class QrMatrix
                 if (y > 0 && x > 0 && dark == Modules[y - 1, x] && dark == Modules[y, x - 1] && dark == Modules[y - 1, x - 1])
                     score += 3;
             }
+        // Alternating white and black runs, with an exterior white run on each side.
+        Span<int> runs = stackalloc int[_size + 2];
         for (int axis = 0; axis < 2; axis++)
             for (int line = 0; line < _size; line++)
             {
-                bool At(int index) => axis == 0 ? Modules[line, index] : Modules[index, line];
-                int run = 1;
-                for (int i = 1; i < _size; i++)
+                bool dark = false;
+                int last = 0;
+                runs[0] = 0;
+                for (int i = 0; i < _size; i++)
                 {
-                    run = At(i) == At(i - 1) ? run + 1 : 1;
-                    if (run == 5) score += 3;
-                    else if (run > 5) score++;
-                }
-                // Finder-like 1:1:3:1:1 runs, including scaled patterns and the exterior white border.
-                for (int start = 0; start < _size; start++)
-                {
-                    if (!At(start) || (start > 0 && At(start - 1))) continue;
-                    int end = start;
-                    while (end < _size && At(end)) end++;
-                    int unit = end - start;
-                    int finish = start + 7 * unit;
-                    if (finish > _size) continue;
-                    bool matches = true;
-                    for (int i = unit; i < 7 * unit; i++)
+                    bool current = axis == 0 ? Modules[line, i] : Modules[i, line];
+                    if (current != dark)
                     {
-                        bool expected = (i >= 2 * unit && i < 5 * unit) || i >= 6 * unit;
-                        if (At(start + i) != expected) { matches = false; break; }
+                        dark = current;
+                        runs[++last] = 0;
                     }
-                    if (!matches || (finish < _size && At(finish))) continue;
-                    int before = 0, after = 0;
-                    for (int i = start - 1; i >= 0 && !At(i); i--) before++;
-                    for (int i = finish; i < _size && !At(i); i++) after++;
-                    if (before == start) before += _size;
-                    if (finish + after == _size) after += _size;
+                    int length = ++runs[last];
+                    if (length == 5) score += 3;
+                    else if (length > 5) score++;
+                }
+
+                if (dark) runs[++last] = 0;
+                runs[0] += _size;
+                runs[last] += _size;
+                for (int start = 1; start + 5 <= last; start += 2)
+                {
+                    int unit = runs[start];
+                    if (runs[start + 1] != unit || runs[start + 2] != 3 * unit ||
+                        runs[start + 3] != unit || runs[start + 4] != unit) continue;
+                    int before = runs[start - 1], after = runs[start + 5];
                     if (before >= 4 * unit && after >= unit) score += 40;
                     if (after >= 4 * unit && before >= unit) score += 40;
                 }
