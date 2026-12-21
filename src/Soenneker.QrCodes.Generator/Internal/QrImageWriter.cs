@@ -21,7 +21,10 @@ internal static class QrImageWriter
         using var compressed = new MemoryStream();
         using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
         {
-            Span<byte> row = stackalloc byte[1 + (width + 7) / 8];
+            int rowLength = 1 + (width + 7) / 8;
+            int batchSize = Math.Min(options.PixelsPerModule, 4096 / rowLength);
+            Span<byte> batch = stackalloc byte[rowLength * batchSize];
+            Span<byte> row = batch[..rowLength];
             for (int moduleY = -border; moduleY < size + border; moduleY++)
             {
                 row.Fill(255);
@@ -32,11 +35,17 @@ internal static class QrImageWriter
                         if (!modules[moduleY, moduleX]) continue;
                         int start = (moduleX + border) * options.PixelsPerModule;
                         int end = start + options.PixelsPerModule;
-                        for (int x = start; x < end; x++)
-                            row[1 + x / 8] &= (byte)~(1 << (7 - x % 8));
+                        if (options.PixelsPerModule == 8)
+                            row[1 + start / 8] = 0;
+                        else
+                            for (int x = start; x < end; x++)
+                                row[1 + x / 8] &= (byte)~(1 << (7 - x % 8));
                     }
-                for (int repeat = 0; repeat < options.PixelsPerModule; repeat++)
-                    zlib.Write(row);
+                for (int repeat = 1; repeat < batchSize; repeat++)
+                    row.CopyTo(batch[(repeat * rowLength)..]);
+
+                for (int remaining = options.PixelsPerModule; remaining > 0; remaining -= batchSize)
+                    zlib.Write(batch[..(Math.Min(remaining, batchSize) * rowLength)]);
             }
         }
         // PNG signature, three 12-byte chunk frames, the header and compressed rows.
@@ -109,12 +118,31 @@ internal static class QrImageWriter
                     int start = x;
                     while (x + 1 < state.size && state.modules[y, x + 1]) x++;
                     int length = x - start + 1;
-                    if (!destination.TryWrite(CultureInfo.InvariantCulture, $"M{start + state.border} {y + state.border}h{length}v1h-{length}z", out int written))
-                        throw new InvalidOperationException("Unexpected SVG path length.");
-                    destination = destination[written..];
+                    int offset = 0;
+                    destination[offset++] = 'M';
+                    WriteNumber(destination, ref offset, start + state.border);
+                    destination[offset++] = ' ';
+                    WriteNumber(destination, ref offset, y + state.border);
+                    destination[offset++] = 'h';
+                    WriteNumber(destination, ref offset, length);
+                    "v1h-".CopyTo(destination[offset..]);
+                    offset += 4;
+                    WriteNumber(destination, ref offset, length);
+                    destination[offset++] = 'z';
+                    destination = destination[offset..];
                 }
             suffix.CopyTo(destination);
         });
+
+        // Coordinates and run lengths are bounded by the largest QR version plus its border.
+        static void WriteNumber(Span<char> destination, ref int offset, int value)
+        {
+            if (value >= 100)
+                destination[offset++] = (char)('0' + value / 100);
+            if (value >= 10)
+                destination[offset++] = (char)('0' + value / 10 % 10);
+            destination[offset++] = (char)('0' + value % 10);
+        }
 
         static int Digits(int value) => value < 10 ? 1 : value < 100 ? 2 : 3;
     }
