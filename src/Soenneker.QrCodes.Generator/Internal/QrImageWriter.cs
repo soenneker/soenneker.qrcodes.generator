@@ -30,19 +30,32 @@ internal static class QrImageWriter
                 row.Fill(255);
                 row[0] = 0; // PNG filter None.
                 if (moduleY >= 0 && moduleY < size)
-                    for (int moduleX = 0; moduleX < size; moduleX++)
+                {
+                    int scale = options.PixelsPerModule;
+                    if (scale == 8)
                     {
-                        if (!modules[moduleY, moduleX]) continue;
-                        int start = (moduleX + border) * options.PixelsPerModule;
-                        int end = start + options.PixelsPerModule;
-                        if (options.PixelsPerModule == 8)
-                            row[1 + start / 8] = 0;
-                        else
-                            for (int x = start; x < end; x++)
-                                row[1 + x / 8] &= (byte)~(1 << (7 - x % 8));
+                        for (int x = 0; x < size; x++)
+                            row[1 + border + x] = modules[moduleY, x] ? (byte)0 : (byte)255;
                     }
-                for (int repeat = 1; repeat < batchSize; repeat++)
-                    row.CopyTo(batch[(repeat * rowLength)..]);
+                    else if (scale == 1)
+                    {
+                        for (int x = 0; x < size; x++)
+                            if (modules[moduleY, x])
+                                row[1 + (x + border) / 8] &= (byte)~(128 >> ((x + border) & 7));
+                    }
+                    else
+                    {
+                        for (int x = 0; x < size; x++)
+                        {
+                            if (!modules[moduleY, x]) continue;
+                            int start = (x + border) * scale;
+                            ClearPixels(row[1..], start, start + scale);
+                        }
+                    }
+                }
+                // Double the initialized prefix to fill repeated rows in logarithmic steps.
+                for (int filled = rowLength; filled < batch.Length; filled *= 2)
+                    batch[..Math.Min(filled, batch.Length - filled)].CopyTo(batch[filled..]);
 
                 for (int remaining = options.PixelsPerModule; remaining > 0; remaining -= batchSize)
                     zlib.Write(batch[..(Math.Min(remaining, batchSize) * rowLength)]);
@@ -58,6 +71,23 @@ internal static class QrImageWriter
         output = WriteChunk(output, "IDAT"u8, compressed.GetBuffer().AsSpan(0, length));
         WriteChunk(output, "IEND"u8, ReadOnlySpan<byte>.Empty);
         return result;
+    }
+
+    private static void ClearPixels(Span<byte> pixels, int start, int end)
+    {
+        int first = start / 8;
+        int last = (end - 1) / 8;
+        int left = 0xff << (8 - (start & 7));
+        int right = 0xff >> (((end - 1) & 7) + 1);
+        if (first == last)
+        {
+            pixels[first] &= (byte)(left | right);
+            return;
+        }
+
+        pixels[first] &= (byte)left;
+        pixels.Slice(first + 1, last - first - 1).Clear();
+        pixels[last] &= (byte)right;
     }
 
     private static Span<byte> WriteChunk(Span<byte> destination, scoped ReadOnlySpan<byte> type, scoped ReadOnlySpan<byte> bytes)
